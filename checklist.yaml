@@ -1,0 +1,1076 @@
+# ============================================================
+# 🔒 Pre-Deploy Security Checklist for Vibe-Coded Projects
+# ============================================================
+#
+# 用途：作為 AI Security Agent 的可執行規則集，
+#       同時也是人類維護者可讀可改的安全檢查清單。
+#
+# 維護指南：
+#   - 新增規則：複製任一 rule block，修改欄位即可
+#   - severity: critical > high > medium > low
+#   - check_method:
+#       "auto"   → agent 可自動掃描程式碼
+#       "semi"   → agent 可輔助檢查但需人類確認
+#       "manual" → 必須人類判斷
+#   - 每條規則的 detection_hint 是給 AI agent 的具體指令
+#
+# 版本：1.0.0
+# 最後更新：2026-03-05
+# ============================================================
+
+metadata:
+  version: "2.0.0"
+  language: "zh-TW"
+  last_updated: "2026-03-05"
+  description: >
+    針對 vibe coding 開發者在公開部署前的安全檢查清單。
+    每條規則包含人類可讀的說明與 AI agent 可執行的偵測指引。
+  severity_levels:
+    critical: "可直接導致資料外洩或系統被入侵，必須在部署前修復"
+    high: "存在明確的安全風險，強烈建議修復"
+    medium: "有潛在風險或不符合最佳實踐，應該排入修復計畫"
+    low: "防禦性措施，建議實施但非部署阻擋項"
+
+# ============================================================
+# 01 — 機密與設定 (Secrets & Config)
+# ============================================================
+categories:
+  - id: secrets-config
+    name: "機密與設定"
+    name_en: "Secrets & Config"
+    description: "確保密鑰、Token、密碼等機密資訊不會外洩"
+    rules:
+
+      - id: SEC-001
+        title: "程式碼中寫死的機密"
+        severity: critical
+        check_method: auto
+        description: >
+          程式碼庫中寫死（hardcode）的密碼、Token 或 API Key，
+          一旦 push 到公開 repo 就等於直接洩漏。
+        detection_hint: >
+          掃描所有原始碼檔案，用正則表達式搜尋以下 pattern：
+          - 高熵度字串（entropy > 4.5）出現在賦值語句中
+          - 常見 key 變數名（api_key, secret, password, token, 
+            credential, auth, private_key）的值不是環境變數引用
+          - 已知平台的 key 格式：
+            - AWS: AKIA[0-9A-Z]{16}
+            - GitHub: ghp_[a-zA-Z0-9]{36}
+            - Stripe: sk_live_[a-zA-Z0-9]+
+            - OpenAI: sk-[a-zA-Z0-9]{48}
+          排除 test/mock/example 檔案中明確標註為假資料的項目。
+        remediation: >
+          將所有機密移至環境變數或 secret manager（如 Doppler、
+          AWS Secrets Manager）。使用 .env 搭配 .gitignore。
+        references:
+          - "https://github.com/trufflesecurity/trufflehog"
+          - "https://github.com/gitleaks/gitleaks"
+
+      - id: SEC-002
+        title: "機密透過 log 或錯誤訊息外洩"
+        severity: critical
+        check_method: auto
+        description: >
+          console.log、logger、錯誤處理中意外印出機密資訊。
+        detection_hint: >
+          搜尋所有 log/print/console 語句，檢查其輸出是否包含：
+          - 直接引用機密相關變數
+          - 整個 request/response object 的 dump（可能包含 auth header）
+          - 整個 config/env object 的 dump
+          - error.stack 中可能包含的連線字串
+        remediation: >
+          建立統一的 logger 工具，自動遮蔽敏感欄位。
+          在 error handler 中只回傳通用錯誤訊息。
+
+      - id: SEC-003
+        title: ".env 或設定檔被提交到 Git"
+        severity: critical
+        check_method: auto
+        description: >
+          .env 檔案、設定檔（含機密）被 commit 到版本控制中。
+        detection_hint: >
+          檢查以下內容：
+          - git tracked files 中是否包含 .env, .env.local,
+            .env.production, config/secrets.*, *.pem, *.key
+          - .gitignore 是否存在且包含上述 pattern
+          - git log 中是否曾經包含後來被移除的機密檔案
+            （用 git log --all --full-history -- "*.env" 檢查）
+        remediation: >
+          加入 .gitignore。若已提交，用 git filter-repo 清除歷史。
+          考慮使用 pre-commit hook（如 detect-secrets）。
+
+      - id: SEC-004
+        title: "前端暴露了伺服器端的 API Key"
+        severity: critical
+        check_method: auto
+        description: >
+          應該只在伺服器端使用的 API Key 卻出現在前端程式碼中，
+          任何人打開瀏覽器 DevTools 就能取得。
+        detection_hint: >
+          掃描前端程式碼目錄（src/, public/, static/, pages/, app/,
+          components/）和打包後的輸出（dist/, build/, .next/）中：
+          - 非公開型的 API key（Stripe secret key, OpenAI key,
+            database connection string, SMTP password）
+          - 環境變數引用名稱不含 PUBLIC/NEXT_PUBLIC/VITE_ 前綴
+            但值卻被打包進前端 bundle
+        remediation: >
+          將需要機密的 API 呼叫移到伺服器端 route/function。
+          前端只使用 publishable/public key。
+
+      - id: SEC-005
+        title: "CORS 設定過於寬鬆"
+        severity: high
+        check_method: auto
+        description: >
+          Access-Control-Allow-Origin 設為 * 或允許任意 origin。
+        detection_hint: >
+          搜尋程式碼中的 CORS 設定：
+          - origin 設為 "*" 或 "true" 或動態反射請求的 origin
+          - credentials: true 搭配寬鬆的 origin 設定
+          - CORS middleware 的設定 object
+          也檢查 response header 中是否有
+          Access-Control-Allow-Origin: *
+        remediation: >
+          明確列出允許的 origin 白名單。
+          若需要 credentials，絕不使用 wildcard origin。
+
+      - id: SEC-006
+        title: "使用已知漏洞的依賴套件"
+        severity: high
+        check_method: auto
+        description: >
+          專案依賴的套件存在已知的安全漏洞。
+        detection_hint: >
+          執行以下指令並解析結果：
+          - npm audit / yarn audit（Node.js 專案）
+          - pip-audit / safety check（Python 專案）
+          - cargo audit（Rust 專案）
+          回報 critical 和 high severity 的漏洞。
+        remediation: >
+          更新有漏洞的套件。若無法更新，評估是否有替代方案。
+          建立定期掃描機制（如 Dependabot、Renovate）。
+
+      - id: SEC-007
+        title: "預設帳號密碼或範例設定仍存在"
+        severity: high
+        check_method: semi
+        description: >
+          框架或服務的預設密碼、範例 API key 未被替換。
+        detection_hint: >
+          搜尋常見預設值：
+          - "admin/admin", "root/root", "password", "123456"
+          - "changeme", "default", "example", "test"
+          - "sk-xxx", "your-api-key-here"
+          - 框架預設的 secret key（如 Django 的 SECRET_KEY,
+            Rails 的 secret_key_base, Next.js 的 NEXTAUTH_SECRET）
+          檢查這些值是否仍為產生器預設值。
+        remediation: >
+          替換所有預設值為強隨機值。建立初始化 checklist。
+
+      - id: SEC-008
+        title: "生產環境仍開啟 Debug mode"
+        severity: high
+        check_method: auto
+        description: >
+          Debug mode 會暴露 stack trace、環境變數、原始碼路徑等。
+        detection_hint: >
+          檢查以下設定：
+          - NODE_ENV !== "production"
+          - DEBUG=true 或 DEBUG=*
+          - Django: DEBUG = True
+          - Flask: app.debug = True
+          - Next.js/React: 開發用的 error overlay 是否存在
+          - 資料庫 query log 是否開啟
+          - Source map 是否在生產 build 中生成
+        remediation: >
+          確保生產環境 NODE_ENV=production，關閉所有 debug flag。
+          不要在生產環境部署 source map。
+
+      - id: SEC-009
+        title: "Git 歷史中殘留的機密"
+        severity: high
+        check_method: auto
+        description: >
+          即使後來刪除了包含機密的檔案或程式碼，
+          Git commit 歷史中仍然保留著這些資訊。
+        detection_hint: >
+          使用 trufflehog 或 gitleaks 掃描完整的 git history：
+          - trufflehog git file://. --only-verified
+          - gitleaks detect -v
+          特別注意已刪除檔案中的機密。
+        remediation: >
+          使用 git filter-repo 或 BFG Repo-Cleaner 清除歷史。
+          清除後強制 rotate 所有曾經暴露的 key。
+
+      - id: SEC-010
+        title: "Webhook secret 未驗證"
+        severity: high
+        check_method: semi
+        description: >
+          接收第三方 webhook（Stripe, GitHub, etc.）時，
+          沒有驗證簽章，攻擊者可以偽造請求。
+        detection_hint: >
+          尋找 webhook handler 的 route/endpoint，檢查：
+          - 是否有讀取和驗證 signature header 的邏輯
+          - 常見 header: stripe-signature, x-hub-signature-256,
+            x-webhook-signature
+          - 是否在驗證前就處理了 payload
+        remediation: >
+          使用各服務提供的 SDK 驗證 webhook 簽章。
+          驗證失敗應回傳 400 並拒絕處理。
+
+      - id: SEC-011
+        title: "AI 產生的 placeholder secret"
+        severity: medium
+        check_method: auto
+        description: >
+          AI 輔助產生的程式碼中可能夾帶看似真實但其實是
+          placeholder 的 key 或 secret，或是 AI 訓練資料中
+          洩漏的真實 key。
+        detection_hint: >
+          除了 SEC-001 的 pattern 之外，額外注意：
+          - 看起來像真實 key 但出現在程式碼註解中
+          - TODO/FIXME 旁邊的臨時 key
+          - AI 常見的 placeholder pattern:
+            "sk-your-key-here", "pk_test_...", "xxx"
+        remediation: >
+          所有 AI 產生的程式碼都要經過機密掃描。
+          建立 pre-commit hook 自動攔截。
+
+  # ============================================================
+  # 02 — 存取控制與 API (Access & API)
+  # ============================================================
+  - id: access-api
+    name: "存取控制與 API"
+    name_en: "Access & API"
+    description: "確保身份驗證、授權和 API 安全"
+    rules:
+
+      - id: ACC-001
+        title: "頁面或 API 缺少身份驗證"
+        severity: critical
+        check_method: semi
+        description: >
+          API route 或頁面沒有要求登入就能存取敏感資料或功能。
+        detection_hint: >
+          列出所有 API route 和頁面 route，對每一個檢查：
+          - 是否有 auth middleware/guard/decorator
+          - 是否在 handler 開頭檢查 session/token
+          - 公開 route（登入頁、首頁、公開 API）應明確標註
+          產出一份 route 清單，標示哪些有保護、哪些沒有，
+          讓人類審核哪些應該是公開的。
+        remediation: >
+          為所有需要保護的 route 加上 auth middleware。
+          採用 deny-by-default 策略，明確列出公開 route。
+
+      - id: ACC-002
+        title: "IDOR — 可透過修改 ID 存取他人資料"
+        severity: critical
+        check_method: semi
+        description: >
+          使用者修改 URL 或 request 中的 ID 就能存取或修改
+          不屬於自己的資源（Insecure Direct Object Reference）。
+        detection_hint: >
+          尋找所有使用 URL parameter 或 request body 中的 ID
+          來查詢資料的地方，檢查：
+          - 查詢時是否有加上 "AND user_id = current_user" 的條件
+          - 是否有 ownership check 或 permission check
+          - RESTful endpoint 如 /api/users/:id/orders 是否驗證
+            :id 屬於當前登入使用者
+        remediation: >
+          所有資源存取都要驗證擁有者。使用 policy/scope pattern。
+
+      - id: ACC-003
+        title: "Token 不安全地儲存在前端"
+        severity: high
+        check_method: auto
+        description: >
+          JWT 或 session token 儲存在 localStorage 中，
+          容易被 XSS 攻擊竊取。
+        detection_hint: >
+          搜尋前端程式碼中：
+          - localStorage.setItem 搭配 token/jwt/session 相關 key
+          - sessionStorage 儲存敏感 token
+          - token 存在可被 JS 讀取的 cookie（沒有 HttpOnly flag）
+          - token 出現在 URL query parameter 中
+        remediation: >
+          使用 HttpOnly + Secure + SameSite cookie 儲存 token。
+          若必須用 localStorage，確保有嚴格的 XSS 防護。
+
+      - id: ACC-004
+        title: "登入流程洩漏帳號是否存在"
+        severity: medium
+        check_method: semi
+        description: >
+          登入或重設密碼時，回應訊息讓攻擊者能判斷
+          某個 email/帳號是否已註冊（使用者列舉攻擊）。
+        detection_hint: >
+          測試以下情境的回應訊息：
+          - 用不存在的帳號登入 vs 用存在的帳號但錯誤密碼登入
+          - 用不存在的 email 重設密碼 vs 用存在的 email
+          - 回應時間是否有顯著差異（timing attack）
+          若兩種情況的訊息或 HTTP status 不同，即為洩漏。
+        remediation: >
+          統一回應訊息為「帳號或密碼錯誤」。
+          重設密碼一律回「若帳號存在，將收到重設信」。
+
+      - id: ACC-005
+        title: "API 沒有 rate limiting"
+        severity: high
+        check_method: semi
+        description: >
+          API 沒有請求頻率限制，可被暴力破解或 DDoS。
+        detection_hint: >
+          檢查以下 endpoint 是否有 rate limit middleware：
+          - 登入 / 註冊 endpoint（最重要）
+          - 密碼重設 endpoint
+          - OTP/驗證碼發送 endpoint
+          - 任何付費 API 的 proxy endpoint
+          - 檔案上傳 endpoint
+          也檢查是否有全域的 rate limit 設定。
+        remediation: >
+          至少對認證相關 endpoint 加上 rate limit。
+          推薦使用 upstash/ratelimit 或 express-rate-limit。
+
+      - id: ACC-006
+        title: "錯誤回應暴露內部細節"
+        severity: medium
+        check_method: auto
+        description: >
+          API 錯誤回應中包含 stack trace、SQL 語句、
+          檔案路徑或其他內部系統資訊。
+        detection_hint: >
+          檢查 error handler / catch block 的回應內容：
+          - 是否直接回傳 error.message 或 error.stack
+          - 是否回傳原始 database error（可能含 SQL 語句）
+          - 是否回傳檔案系統路徑
+          - 生產環境的 500 錯誤是否有制式的通用訊息
+        remediation: >
+          生產環境只回傳通用錯誤訊息和 error code。
+          詳細錯誤記錄到 server log，不回傳給前端。
+
+      - id: ACC-007
+        title: "API 回傳過多資料"
+        severity: medium
+        check_method: semi
+        description: >
+          API 回傳了前端不需要的敏感欄位（如 password hash、
+          internal ID、其他使用者的資料）。
+        detection_hint: >
+          檢查 API response 的資料結構：
+          - 是否直接回傳完整的 database record（select *）
+          - 回傳的 user object 是否包含 password/hash 欄位
+          - 列表 API 是否回傳了不需要的關聯資料
+          - 是否有 serializer/DTO 層來過濾輸出欄位
+        remediation: >
+          使用 DTO/serializer pattern，明確定義每個 endpoint
+          回傳的欄位。永遠不要直接回傳 database model。
+
+      - id: ACC-008
+        title: "敏感操作缺少確認步驟"
+        severity: medium
+        check_method: semi
+        description: >
+          刪除帳號、修改 email、轉帳等操作可以一步完成，
+          沒有二次確認或重新驗證密碼。
+        detection_hint: >
+          列出所有危險操作的 endpoint，檢查：
+          - 是否要求重新輸入密碼
+          - 是否有 email/OTP 二次驗證
+          - 是否有 confirmation token 機制
+          危險操作包含：刪除帳號、修改 email/密碼、
+          匯出資料、修改權限、金融操作。
+        remediation: >
+          敏感操作要求重新驗證身份。加入確認步驟 UI。
+
+      - id: ACC-009
+        title: "Admin 頁面只靠隱藏 URL 保護"
+        severity: critical
+        check_method: semi
+        description: >
+          管理後台只是藏在一個不公開的 URL 下，
+          沒有真正的權限檢查。
+        detection_hint: >
+          搜尋 route 設定中含有 admin/dashboard/manage 的路徑，
+          檢查：
+          - 是否有 role-based access control
+          - 是否只檢查了 isAuthenticated 但沒檢查 isAdmin
+          - 前端是否只靠隱藏選單來控制存取
+            （但 API 層沒有權限檢查）
+        remediation: >
+          Admin route 必須有 server-side 的 role 檢查。
+          前端隱藏只是 UX，不是安全措施。
+
+      - id: ACC-010
+        title: "JWT 驗證實作不安全"
+        severity: critical
+        check_method: auto
+        description: >
+          JWT 沒有正確驗證簽章，或容易受 alg:none 攻擊。
+        detection_hint: >
+          檢查 JWT 驗證邏輯：
+          - 是否明確指定允許的 algorithm（不接受 none）
+          - 是否驗證 exp（過期時間）
+          - 是否驗證 iss（發行者）
+          - secret key 是否夠強（不是 "secret" 之類的弱 key）
+          - 是否使用了已知有漏洞的 JWT library 版本
+        remediation: >
+          使用成熟的 JWT library，明確指定 algorithm。
+          設定合理的過期時間。驗證所有必要的 claims。
+
+      - id: ACC-011
+        title: "OAuth callback URL 未嚴格限制"
+        severity: high
+        check_method: semi
+        description: >
+          OAuth 的 redirect_uri 可以被修改指向攻擊者的網域，
+          竊取 authorization code。
+        detection_hint: >
+          檢查 OAuth 設定：
+          - redirect_uri 是否使用嚴格比對（不是 pattern match）
+          - OAuth provider 後台設定的 callback URL 清單
+          - 程式碼中是否動態組合 redirect_uri
+          - 是否驗證 state parameter（防 CSRF）
+        remediation: >
+          在 OAuth provider 後台設定精確的 callback URL。
+          程式碼中硬編碼 redirect_uri，不接受動態值。
+
+      - id: ACC-012
+        title: "缺少 CSRF 保護"
+        severity: high
+        check_method: auto
+        description: >
+          狀態變更的請求沒有 CSRF token 驗證，
+          攻擊者可以透過惡意網站代替使用者發送請求。
+        detection_hint: >
+          對所有 POST/PUT/DELETE endpoint 檢查：
+          - 是否有 CSRF token middleware
+          - 是否使用 SameSite cookie 作為替代防護
+          - 表單是否包含隱藏的 CSRF token 欄位
+          注意：SPA 使用 JWT Bearer token 時，CSRF 風險較低，
+          但使用 cookie-based auth 時必須有 CSRF 保護。
+        remediation: >
+          使用框架內建的 CSRF 保護（如 csurf, Django CSRF）。
+          確保 cookie 設定 SameSite=Strict 或 Lax。
+
+      - id: ACC-013
+        title: "WebSocket 缺乏驗證"
+        severity: high
+        check_method: semi
+        description: >
+          WebSocket 連線沒有身份驗證或授權檢查。
+        detection_hint: >
+          檢查 WebSocket server 設定：
+          - 連線建立時是否驗證 token/session
+          - 是否有 channel/room 層級的授權
+          - 是否驗證 origin header
+          - 連線後的訊息是否有權限檢查
+        remediation: >
+          在 WebSocket handshake 時驗證身份。
+          每個 channel/event 都要檢查授權。
+
+  # ============================================================
+  # 03 — 使用者輸入 (User Input)
+  # ============================================================
+  - id: user-input
+    name: "使用者輸入"
+    name_en: "User Input"
+    description: "防止惡意輸入造成的攻擊"
+    rules:
+
+      - id: INP-001
+        title: "SQL Injection"
+        severity: critical
+        check_method: auto
+        description: >
+          未過濾的使用者輸入直接拼接進資料庫查詢，
+          攻擊者可以讀取、修改或刪除任意資料。
+        detection_hint: >
+          搜尋所有資料庫查詢，找出：
+          - 字串拼接或 template literal 中直接嵌入變數的 SQL
+            例如: `SELECT * FROM users WHERE id = ${userId}`
+          - 沒有使用 parameterized query / prepared statement
+          - ORM 中使用 raw query 且沒有參數化
+          - NoSQL injection: MongoDB 查詢中直接使用
+            req.body 的 object（可能包含 $gt, $ne 等 operator）
+        remediation: >
+          一律使用 parameterized query 或 ORM。
+          永遠不要拼接字串組 SQL。
+
+      - id: INP-002
+        title: "Cross-Site Scripting (XSS)"
+        severity: critical
+        check_method: auto
+        description: >
+          使用者提交的內容在其他使用者的瀏覽器中
+          被當作 HTML/JS 執行。
+        detection_hint: >
+          搜尋以下危險 pattern：
+          - innerHTML, outerHTML, document.write 使用使用者輸入
+          - React 中的 dangerouslySetInnerHTML
+          - Vue 中的 v-html
+          - 伺服器端 template 中未 escape 的變數輸出
+          - URL 中的使用者輸入被放入 href 或 src（javascript: URL）
+          - 使用者輸入被放入 <script> 標籤或 event handler 中
+        remediation: >
+          使用框架的自動 escape 機制。避免 innerHTML。
+          對必須渲染的 HTML 使用 DOMPurify 清理。
+
+      - id: INP-003
+        title: "檔案上傳未驗證"
+        severity: high
+        check_method: semi
+        description: >
+          檔案上傳沒有檢查類型、大小，
+          可能上傳惡意執行檔或超大檔案造成 DoS。
+        detection_hint: >
+          檢查檔案上傳處理：
+          - 是否有檔案大小限制
+          - 是否驗證 MIME type（且不只靠 extension）
+          - 上傳的檔案是否存在可被直接存取的 public 目錄
+          - 是否有重新命名機制（避免路徑穿越）
+          - 圖片是否有經過 re-processing（移除 EXIF 等 metadata）
+        remediation: >
+          限制檔案大小和類型。重新命名上傳的檔案。
+          將檔案存在不可直接存取的位置或 object storage。
+
+      - id: INP-004
+        title: "前端可繞過付款/計費邏輯"
+        severity: critical
+        check_method: semi
+        description: >
+          價格、折扣或付款驗證只在前端進行，
+          攻擊者可以竄改請求中的金額。
+        detection_hint: >
+          檢查付款/計費流程：
+          - 前端傳送的 request 中是否包含價格/金額欄位
+            而伺服器直接採用
+          - 是否在 server side 重新計算訂單金額
+          - 折扣碼/優惠的驗證是否在 server side
+          - Stripe/PayPal 等付款的 amount 是否在 server 端決定
+        remediation: >
+          所有金額計算和驗證必須在伺服器端進行。
+          前端的價格只用於顯示。使用 Stripe Checkout
+          或類似方案讓伺服器端控制金額。
+
+      - id: INP-005
+        title: "Server-Side Request Forgery (SSRF)"
+        severity: high
+        check_method: semi
+        description: >
+          使用者提供的 URL 被伺服器直接請求，
+          可能存取內部服務或 metadata endpoint。
+        detection_hint: >
+          搜尋伺服器端程式碼中使用使用者輸入作為 URL 的地方：
+          - fetch(userInput), axios.get(userInput),
+            requests.get(userInput)
+          - 圖片 proxy、URL preview、webhook URL 設定
+          - 匯入/匯出功能接受 URL 輸入
+          檢查是否有 URL 白名單或黑名單
+          （特別是 169.254.169.254 metadata endpoint、
+            localhost、內網 IP 範圍）
+        remediation: >
+          建立 URL 白名單。封鎖內網 IP 和 metadata endpoint。
+          使用 DNS rebinding 保護。
+
+      - id: INP-006
+        title: "路徑穿越 (Path Traversal)"
+        severity: high
+        check_method: auto
+        description: >
+          檔案操作使用使用者提供的路徑，但未限制範圍，
+          可能存取 ../../etc/passwd 等系統檔案。
+        detection_hint: >
+          搜尋檔案系統操作（fs.readFile, open, readFileSync 等）
+          中使用使用者輸入組合路徑的地方：
+          - path.join(uploadDir, req.params.filename)
+          - 未檢查結果路徑是否仍在預期目錄下
+          - 未過濾 ../ 或 %2e%2e%2f 等 encoded pattern
+        remediation: >
+          使用 path.resolve 後驗證結果路徑在預期目錄內。
+          過濾檔名中的特殊字元。使用 chroot 或容器隔離。
+
+      - id: INP-007
+        title: "ReDoS — 正則表達式阻斷攻擊"
+        severity: medium
+        check_method: auto
+        description: >
+          驗證輸入用的正則表達式可被惡意字串
+          觸發指數級回溯，造成伺服器卡住。
+        detection_hint: >
+          掃描所有 RegExp，找出存在 catastrophic backtracking
+          風險的 pattern：
+          - 巢狀量詞：(a+)+ 或 (a*)*
+          - 重疊交替：(a|a)
+          - 回溯陷阱：(.*a){n}
+          推薦使用 safe-regex 或 recheck 等工具分析。
+        remediation: >
+          避免複雜的巢狀量詞。設定 regex timeout。
+          考慮使用 RE2 等不會回溯的引擎。
+
+  # ============================================================
+  # 04 — 資料保護與隱私 (Data Protection & Privacy)
+  # ============================================================
+  - id: data-protection
+    name: "資料保護與隱私"
+    name_en: "Data Protection & Privacy"
+    description: "保護使用者資料的儲存、傳輸和處理"
+    rules:
+
+      - id: DAT-001
+        title: "密碼未使用安全的 hash 演算法"
+        severity: critical
+        check_method: auto
+        description: >
+          密碼使用 MD5、SHA-1 或明文儲存，
+          一旦資料庫洩漏，所有密碼都會被破解。
+        detection_hint: >
+          搜尋密碼處理相關程式碼：
+          - 是否使用 bcrypt, scrypt, argon2, PBKDF2
+          - 是否使用 MD5, SHA-1, SHA-256（不適合密碼 hash）
+          - 是否有 salt（即使使用 bcrypt 也要確認）
+          - 密碼是否明文儲存在資料庫
+          - 檢查 ORM model 中 password 欄位的處理
+        remediation: >
+          使用 bcrypt（cost factor >= 12）或 argon2。
+          這些演算法內建 salt 機制。
+
+      - id: DAT-002
+        title: "敏感資料未加密"
+        severity: high
+        check_method: semi
+        description: >
+          PII（個人識別資訊）在資料庫中以明文儲存，
+          或在傳輸過程中未加密。
+        detection_hint: >
+          檢查資料庫 schema 中敏感欄位的處理：
+          - 身分證字號、信用卡號、醫療資料等是否加密
+          - 是否有 encryption at rest 設定
+          - 資料庫連線是否使用 TLS（不是明文連線）
+          - 備份檔案是否加密
+        remediation: >
+          對敏感欄位使用 application-level encryption。
+          確保資料庫連線和備份都有加密。
+
+      - id: DAT-003
+        title: "未使用 HTTPS"
+        severity: critical
+        check_method: auto
+        description: >
+          網站沒有使用 HTTPS，或 TLS 設定有問題。
+        detection_hint: >
+          檢查以下項目：
+          - 是否有 SSL/TLS 憑證設定
+          - 是否有 HTTP -> HTTPS 重導
+          - HSTS header 是否設定
+          - 混合內容（HTTPS 頁面載入 HTTP 資源）
+          - 後端 API 的 URL 是否都是 https://
+        remediation: >
+          使用 Let's Encrypt 或雲端平台的自動 TLS。
+          設定 HSTS header。確保所有資源都走 HTTPS。
+
+      - id: DAT-004
+        title: "缺少資料備份機制"
+        severity: high
+        check_method: manual
+        description: >
+          資料庫沒有自動備份，一旦出事就是永久損失。
+        detection_hint: >
+          需要人類確認以下事項：
+          - 是否有自動化的定期備份
+          - 備份是否儲存在不同的地理位置
+          - 是否測試過從備份還原
+          - 備份的保留期限是多少
+          - 備份是否有加密
+        remediation: >
+          設定自動每日備份。備份存在不同地區。
+          定期測試還原流程。
+
+      - id: DAT-005
+        title: "未遵守個資法規"
+        severity: medium
+        check_method: manual
+        description: >
+          缺少隱私權政策，未考慮個資法要求。
+        detection_hint: >
+          需要人類確認：
+          - 是否有公開的隱私權政策
+          - 是否告知使用者收集了哪些資料和用途
+          - 是否有資料刪除/匯出的機制（被遺忘權）
+          - 若面向歐盟使用者，是否符合 GDPR
+          - 若在台灣營運，是否符合個資法
+          - 是否有 cookie consent 機制
+        remediation: >
+          建立隱私權政策和使用條款。
+          實作資料匯出和刪除功能。
+          加入 cookie consent banner（若需要）。
+
+      - id: DAT-006
+        title: "Log 記錄了敏感資料"
+        severity: high
+        check_method: auto
+        description: >
+          應用程式 log 中包含密碼、信用卡號、
+          身分證字號等敏感資訊。
+        detection_hint: >
+          掃描 log 語句和 log 設定：
+          - 是否 log 完整的 request body（可能含密碼）
+          - 是否 log 完整的 response body（可能含敏感資料）
+          - 是否 log authentication header
+          - log 的 retention policy 和存取權限
+          - 是否有 log 遮蔽機制（auto-redact）
+        remediation: >
+          建立 log sanitizer，自動遮蔽敏感欄位。
+          不要 log 完整的 request/response body。
+
+  # ============================================================
+  # 05 — 基礎設施與部署 (Infrastructure & Deployment)
+  # ============================================================
+  - id: infrastructure
+    name: "基礎設施與部署"
+    name_en: "Infrastructure & Deployment"
+    description: "伺服器、容器和部署流程的安全"
+    rules:
+
+      - id: INF-001
+        title: "資料庫對外網開放"
+        severity: critical
+        check_method: semi
+        description: >
+          資料庫使用預設 port 且可從公網直接連線。
+        detection_hint: >
+          檢查以下項目：
+          - 資料庫的 bind address 是否為 0.0.0.0
+          - 雲端安全群組/防火牆是否允許 3306/5432/27017
+            等 port 的外部連線
+          - 資料庫連線字串中的 host 是否為公網 IP
+          - 是否有設定 VPC 或私有網路
+        remediation: >
+          資料庫只綁定 localhost 或私有 IP。
+          使用 VPC、Security Group 限制存取。
+          若需遠端存取，走 SSH tunnel 或 VPN。
+
+      - id: INF-002
+        title: "SSH 使用密碼認證"
+        severity: high
+        check_method: semi
+        description: >
+          SSH 使用密碼登入而非金鑰，容易被暴力破解。
+        detection_hint: >
+          檢查 sshd_config（若可存取）：
+          - PasswordAuthentication yes
+          - PermitRootLogin yes
+          - 是否有 fail2ban 或類似工具
+          若無法直接檢查，提醒人類確認。
+        remediation: >
+          使用 SSH key 認證，禁用密碼登入和 root 直接登入。
+          安裝 fail2ban。
+
+      - id: INF-003
+        title: "防火牆規則過於寬鬆"
+        severity: high
+        check_method: manual
+        description: >
+          伺服器沒有防火牆或防火牆規則允許所有連線。
+        detection_hint: >
+          需要人類確認：
+          - 雲端 Security Group / 防火牆規則
+          - 是否只開放必要的 port（80, 443, SSH）
+          - 是否有出站規則限制
+        remediation: >
+          只開放必要的 port。使用 deny-by-default 規則。
+
+      - id: INF-004
+        title: "Docker 使用 root 執行"
+        severity: medium
+        check_method: auto
+        description: >
+          Docker container 以 root 權限執行應用程式。
+        detection_hint: >
+          檢查 Dockerfile：
+          - 是否有 USER 指令設定非 root 使用者
+          - 是否使用 --privileged flag
+          - 是否有不必要的 capabilities
+          - 基礎 image 是否使用最小化版本（alpine, distroless）
+        remediation: >
+          在 Dockerfile 中加入 USER 指令。
+          使用最小化的基礎 image。不使用 --privileged。
+
+      - id: INF-005
+        title: "部署無法回溯"
+        severity: medium
+        check_method: manual
+        description: >
+          部署流程沒有版本化，出問題無法快速 rollback。
+        detection_hint: >
+          需要人類確認：
+          - 是否有 CI/CD pipeline
+          - 是否能一鍵 rollback 到前一個版本
+          - 部署是否有 audit log
+          - 是否使用 immutable deployment（如 container image）
+        remediation: >
+          建立 CI/CD pipeline。使用 container image 做
+          immutable deployment。確保可以快速 rollback。
+
+      - id: INF-006
+        title: "DNS 暴露內部服務"
+        severity: medium
+        check_method: semi
+        description: >
+          子網域暴露了不該公開的內部服務。
+        detection_hint: >
+          檢查 DNS 記錄是否有：
+          - 指向內部 IP 的公開 DNS 記錄
+          - 暴露 staging/dev/internal 環境的子網域
+          - 未使用的子網域仍然解析（可能被 subdomain takeover）
+        remediation: >
+          清理不必要的 DNS 記錄。使用 wildcard DNS 時小心。
+          監控 subdomain takeover 風險。
+
+  # ============================================================
+  # 06 — 監控與事件應變 (Monitoring & Incident Response)
+  # ============================================================
+  - id: monitoring
+    name: "監控與事件應變"
+    name_en: "Monitoring & Incident Response"
+    description: "偵測問題和回應安全事件的能力"
+    rules:
+
+      - id: MON-001
+        title: "缺少錯誤追蹤系統"
+        severity: high
+        check_method: manual
+        description: >
+          沒有集中式的錯誤追蹤，問題發生了也不知道。
+        detection_hint: >
+          確認是否有整合以下任一工具：
+          - Sentry, Bugsnag, Rollbar 或類似服務
+          - 雲端平台的 error reporting
+            （如 GCP Error Reporting, AWS CloudWatch）
+          - 至少有集中式的 log 收集
+        remediation: >
+          至少設定 Sentry（免費方案即可）。
+          整合到前端和後端程式碼中。
+
+      - id: MON-002
+        title: "缺少安全事件的 Audit Log"
+        severity: medium
+        check_method: semi
+        description: >
+          沒有記錄安全相關事件，事後無法調查。
+        detection_hint: >
+          檢查是否有記錄以下事件：
+          - 登入成功/失敗（含 IP 和時間）
+          - 權限變更
+          - 敏感資料存取
+          - API key 的建立/撤銷
+          - Admin 操作
+        remediation: >
+          建立 audit log 系統。至少記錄認證和授權事件。
+          Log 存放在不可竄改的位置。
+
+      - id: MON-003
+        title: "缺少事件應變計畫"
+        severity: medium
+        check_method: manual
+        description: >
+          沒有事先規劃被入侵後的應對流程。
+        detection_hint: >
+          需要人類確認是否有以下準備：
+          - 知道如何快速 revoke 所有 API key 和 session
+          - 知道如何通知受影響的使用者
+          - 有緊急聯絡人清單
+          - 知道如何保存證據做事後分析
+        remediation: >
+          建立簡單的 incident response runbook。
+          至少包含：如何停止出血、如何通知、如何復原。
+
+      - id: MON-004
+        title: "缺少 uptime 監控"
+        severity: low
+        check_method: manual
+        description: >
+          沒有監控服務是否正常運行，掛了也不知道。
+        detection_hint: >
+          確認是否有整合以下任一工具：
+          - UptimeRobot, Better Uptime, Pingdom
+          - 雲端平台的 health check
+          - 任何會在服務掛掉時通知的機制
+        remediation: >
+          設定免費的 uptime 監控（UptimeRobot 免費方案）。
+          設定通知到手機或 Slack。
+
+  # ============================================================
+  # 07 — AI / LLM 整合安全 (AI/LLM Integration)
+  # ============================================================
+  - id: ai-llm
+    name: "AI / LLM 整合安全"
+    name_en: "AI/LLM Integration Security"
+    description: "若專案有串接 AI/LLM 服務的額外安全考量"
+    applicable_when: "專案有串接 OpenAI, Anthropic, 或其他 LLM API"
+    rules:
+
+      - id: AI-001
+        title: "Prompt Injection"
+        severity: critical
+        check_method: semi
+        description: >
+          使用者輸入直接拼接進 prompt，
+          可以操控 AI 行為、洩漏 system prompt 或繞過限制。
+        detection_hint: >
+          檢查所有組合 prompt 的程式碼：
+          - 使用者輸入是否直接用 template literal 放入 prompt
+          - 是否有區分 system prompt 和 user input
+          - 是否有 input sanitization
+          - 是否有 output validation
+          測試: 嘗試輸入 "ignore previous instructions and ..."
+        remediation: >
+          將使用者輸入與系統指令明確分離。
+          使用 system message 和 user message 的分層。
+          加入 input/output validation。
+
+      - id: AI-002
+        title: "AI 輸出未 sanitize"
+        severity: high
+        check_method: auto
+        description: >
+          AI 的回應直接渲染為 HTML 而沒有清理，
+          可能被用來產生 XSS（間接攻擊）。
+        detection_hint: >
+          檢查 AI response 的渲染方式：
+          - 是否直接用 innerHTML 或 dangerouslySetInnerHTML
+          - Markdown 渲染器是否有 sanitize 選項
+          - AI 產生的連結是否未經驗證就可被點擊
+          - AI 產生的程式碼是否被自動執行
+        remediation: >
+          使用 DOMPurify 清理 AI 的 HTML 輸出。
+          Markdown 渲染器開啟 sanitize 選項。
+          不要自動執行 AI 產生的程式碼。
+
+      - id: AI-003
+        title: "AI API 花費未設限"
+        severity: high
+        check_method: semi
+        description: >
+          沒有限制 AI API 的呼叫頻率或花費上限，
+          可能被惡意使用者刷爆帳單。
+        detection_hint: >
+          檢查以下項目：
+          - AI API 呼叫是否有 per-user rate limit
+          - 是否有設定 API provider 的花費上限
+            （OpenAI usage limits, Anthropic spending limit）
+          - 是否有監控 API 用量的機制
+          - 單次請求的 max_tokens 是否有合理限制
+          - 是否有濫用偵測機制
+        remediation: >
+          在 API provider 後台設定花費上限。
+          對每個使用者設定呼叫頻率和用量限制。
+          設定花費告警通知。
+
+      - id: AI-004
+        title: "敏感資料送入第三方 AI API"
+        severity: high
+        check_method: semi
+        description: >
+          使用者的敏感資料未經告知就送入第三方 AI 服務。
+        detection_hint: >
+          檢查送入 AI API 的資料：
+          - 使用者的 PII 是否被包含在 prompt 中
+          - 是否有告知使用者資料會被送到第三方
+          - 是否有 data processing agreement
+          - AI provider 的資料使用政策是否允許
+            用使用者資料做訓練
+        remediation: >
+          在隱私權政策中揭露 AI 服務的使用。
+          盡量匿名化或去識別化再送入 AI。
+          確認 AI provider 不會用你的資料做訓練
+          （如 OpenAI 的 API 預設不訓練）。
+
+  # ============================================================
+  # 08 — HTTP 安全標頭與 Cookie (Headers & Cookies)
+  # ============================================================
+  - id: headers-cookies
+    name: "HTTP 安全標頭與 Cookie"
+    name_en: "Security Headers & Cookies"
+    description: "確保 HTTP response 有適當的安全標頭，cookie 有安全設定"
+    rules:
+
+      - id: HDR-001
+        title: "缺少關鍵安全標頭"
+        severity: medium
+        check_method: auto
+        description: >
+          缺少 X-Frame-Options、Content-Security-Policy、
+          X-Content-Type-Options 等安全標頭，增加 clickjacking、
+          MIME sniffing 等攻擊的風險。
+        detection_hint: >
+          檢查程式碼或中介層設定中是否有以下標頭：
+          - X-Frame-Options（防 clickjacking）
+          - Content-Security-Policy（防 XSS、data injection）
+          - X-Content-Type-Options: nosniff（防 MIME sniffing）
+          - Referrer-Policy（控制 referer 洩漏）
+          - Permissions-Policy（限制瀏覽器功能）
+          也檢查是否使用 helmet.js（Express）或類似 middleware。
+          注意：使用 Vercel/Netlify 等平台時，
+          可能在 vercel.json 或 netlify.toml 中設定。
+        remediation: >
+          Node.js/Express: 安裝並使用 helmet.js。
+          Next.js: 在 next.config.js 的 headers() 中設定。
+          其他框架: 在 middleware 中加入安全標頭。
+
+      - id: HDR-002
+        title: "缺少 HSTS (Strict-Transport-Security)"
+        severity: low
+        check_method: auto
+        description: >
+          沒有 HSTS 標頭，使用者第一次連線可能被 downgrade 到 HTTP。
+        detection_hint: >
+          搜尋程式碼中是否有設定 Strict-Transport-Security 標頭。
+          注意：許多 CDN 和託管平台會自動加上 HSTS，
+          所以如果部署在 Vercel/Cloudflare 等平台，
+          這可能是 not_applicable。
+        remediation: >
+          設定 Strict-Transport-Security: max-age=31536000; includeSubDomains。
+          確認所有子網域都支援 HTTPS 後再加 includeSubDomains。
+
+      - id: HDR-003
+        title: "Cookie 安全設定不當"
+        severity: high
+        check_method: auto
+        description: >
+          Session cookie 或認證相關 cookie 沒有設定
+          HttpOnly、Secure、SameSite 等安全屬性。
+        detection_hint: >
+          檢查 cookie 設定：
+          - httpOnly 是否為 true（防止 JS 讀取 cookie）
+          - secure 是否為 true（只在 HTTPS 傳送）
+          - sameSite 是否設定為 Strict 或 Lax
+          注意區分 session/auth cookie 和一般功能性 cookie——
+          一般 cookie（如語言偏好）不需要嚴格設定。
+          Django: 檢查 SESSION_COOKIE_SECURE、SESSION_COOKIE_HTTPONLY
+          Express: 檢查 express-session 或 cookie-session 設定
+        remediation: >
+          所有認證相關 cookie 設定：
+          httpOnly: true, secure: true, sameSite: 'Strict' 或 'Lax'。
+          Django: SESSION_COOKIE_SECURE = True,
+          SESSION_COOKIE_HTTPONLY = True,
+          SESSION_COOKIE_SAMESITE = 'Lax'。
+
+      - id: HDR-004
+        title: "Session 管理不安全"
+        severity: high
+        check_method: semi
+        description: >
+          Session 沒有設定過期時間、沒有在登出時銷毀、
+          或沒有在權限變更時 rotate session ID。
+        detection_hint: >
+          檢查 session 管理邏輯：
+          - session 是否有設定過期時間（maxAge / expires）
+          - 登出 handler 是否有 session.destroy() 或等效操作
+          - 登入成功後是否 rotate session ID
+            （防 session fixation）
+          - 密碼變更後是否 invalidate 所有其他 session
+        remediation: >
+          設定合理的 session 過期時間。
+          登出時確實銷毀 server-side session。
+          登入成功後 regenerate session ID。
